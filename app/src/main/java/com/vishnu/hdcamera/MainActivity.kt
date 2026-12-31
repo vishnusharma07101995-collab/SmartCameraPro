@@ -6,6 +6,8 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.drawable.GradientDrawable
@@ -14,10 +16,12 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.media.MediaActionSound
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.CountDownTimer
 import android.provider.MediaStore
@@ -42,6 +46,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
@@ -397,6 +402,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             Mode.PORTRAIT -> ExtensionMode.BOKEH
             Mode.NIGHT -> ExtensionMode.NIGHT
             Mode.HDR -> ExtensionMode.HDR
+            // Photo mode: use the phone maker's own multi-frame processing when offered
+            Mode.PHOTO -> if (prefs.getBoolean("smart", true)) bestPhotoExtension(selector) else ExtensionMode.NONE
             else -> ExtensionMode.NONE
         }
         var usingExtension = false
@@ -408,7 +415,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             } else if (mode == Mode.PORTRAIT) {
                 softwarePortrait = true
                 toast("पोर्ट्रेट: व्यक्ति पर फ़ोकस, पीछे ब्लर")
-            } else {
+            } else if (mode != Mode.PHOTO) {
                 toast("इस फ़ोन में ${mode.title} मोड का सपोर्ट नहीं है")
             }
         }
@@ -440,7 +447,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setJpegQuality(prefs.getInt("jpeg", 100))
                 .setTargetRotation(rotation)
-            if (!usingExtension) b.setResolutionSelector(resolutionSelector(true))
+            if (!usingExtension) {
+                b.setResolutionSelector(resolutionSelector(true))
+                highQualityProcessing(b, p, selector)
+            }
             imageCapture = b.build().also { group.addUseCase(it) }
         }
         if (ratioSetting() == 2) previewView.viewPort?.let { group.setViewPort(it) }
@@ -456,6 +466,72 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         iso = null; exposureNs = null; focusDistance = null
         whiteBalance = CameraMetadata.CONTROL_AWB_MODE_AUTO
         buildProPanel()
+    }
+
+    private fun bestPhotoExtension(selector: CameraSelector): Int {
+        val ext = extensions ?: return ExtensionMode.NONE
+        return listOf(ExtensionMode.AUTO, ExtensionMode.HDR)
+            .firstOrNull { ext.isExtensionAvailable(selector, it) } ?: ExtensionMode.NONE
+    }
+
+    /** Ask the camera for its best noise reduction, sharpening and lens correction. */
+    private fun highQualityProcessing(b: ImageCapture.Builder, p: ProcessCameraProvider, selector: CameraSelector) {
+        val cameraInfo = selector.filter(p.availableCameraInfos).firstOrNull() ?: return
+        val info = Camera2CameraInfo.from(cameraInfo)
+        val extender = Camera2Interop.Extender(b)
+        fun set(key: CaptureRequest.Key<Int>, available: CameraCharacteristics.Key<IntArray>, value: Int) {
+            if (info.getCameraCharacteristic(available)?.contains(value) == true) {
+                extender.setCaptureRequestOption(key, value)
+            }
+        }
+        set(CaptureRequest.NOISE_REDUCTION_MODE,
+            CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+            CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+        set(CaptureRequest.EDGE_MODE,
+            CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES,
+            CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+        set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+            CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES,
+            CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+        set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+            CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
+            CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+    }
+
+    /** What this phone really lets third-party apps capture. */
+    private fun showCameraInfo() {
+        val manager = getSystemService(CAMERA_SERVICE) as CameraManager
+        fun mp(s: android.util.Size) = "%d×%d (%.1f MP)".format(s.width, s.height, s.width * s.height / 1e6)
+        val text = StringBuilder("फ़ोन: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n")
+        for (id in manager.cameraIdList) {
+            val c = manager.getCameraCharacteristics(id)
+            val front = c.get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_FRONT
+            val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+            val sizes = map.getOutputSizes(ImageFormat.JPEG).orEmpty().toList() +
+                map.getHighResolutionOutputSizes(ImageFormat.JPEG).orEmpty()
+            val best = sizes.maxByOrNull { it.width.toLong() * it.height } ?: continue
+            text.append("\nकैमरा $id (${if (front) "आगे" else "पीछे"}): ${mp(best)}")
+            if (Build.VERSION.SDK_INT >= 31) {
+                c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+                    ?.getOutputSizes(ImageFormat.JPEG)
+                    ?.maxByOrNull { it.width.toLong() * it.height }
+                    ?.let { text.append("\n   सेंसर का फ़ुल मोड: ${mp(it)}") }
+            }
+        }
+        AlertDialog.Builder(this).setTitle("कैमरा जानकारी").setMessage(text)
+            .setPositiveButton("ठीक है", null).show()
+    }
+
+    /** Show the real resolution and size of the saved photo. */
+    private fun reportPhoto(uri: Uri) {
+        runCatching {
+            contentResolver.openFileDescriptor(uri, "r")?.use {
+                val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFileDescriptor(it.fileDescriptor, null, o)
+                toast("%d×%d · %.1f MP · %.1f MB".format(
+                    o.outWidth, o.outHeight, o.outWidth * o.outHeight / 1e6, it.statSize / 1048576.0))
+            }
+        }
     }
 
     private fun setMode(m: Mode) {
@@ -611,20 +687,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun showSettings() {
-        val keys = arrayOf("sound", "mirror", "volumeKey", "level", "uhd")
+        val keys = arrayOf("sound", "mirror", "volumeKey", "level", "uhd", "smart")
         val names = arrayOf(
-            "शटर की आवाज़", "सेल्फ़ी मिरर सेव करें", "वॉल्यूम बटन से फ़ोटो", "लेवल लाइन", "4K वीडियो (बंद = Full HD)"
+            "शटर की आवाज़", "सेल्फ़ी मिरर सेव करें", "वॉल्यूम बटन से फ़ोटो", "लेवल लाइन", "4K वीडियो (बंद = Full HD)", "स्मार्ट प्रोसेसिंग (बंद = पूरा रेज़ोल्यूशन)"
         )
-        val defaults = booleanArrayOf(true, true, true, true, true)
+        val defaults = booleanArrayOf(true, true, true, true, true, true)
         val checked = BooleanArray(keys.size) { prefs.getBoolean(keys[it], defaults[it]) }
         AlertDialog.Builder(this)
             .setTitle("सेटिंग्स")
             .setMultiChoiceItems(names, checked) { _, i, on -> prefs.edit().putBoolean(keys[i], on).apply() }
             .setNeutralButton("फ़ोटो क्वालिटी") { _, _ -> showQuality() }
+            .setNegativeButton("कैमरा जानकारी") { _, _ -> showCameraInfo() }
             .setPositiveButton("ठीक है", null)
             .setOnDismissListener {
                 overlay.showLevel = prefs.getBoolean("level", true)
-                if (mode == Mode.VIDEO) bind()
+                if (mode == Mode.VIDEO || mode == Mode.PHOTO) bind()
             }
             .show()
     }
@@ -762,6 +839,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         lastUri = uri
         lastMime = mime
         showThumb(uri)
+        if (mime == "image/jpeg") reportPhoto(uri)
     }
 
     private fun failed(e: Throwable) {
